@@ -100,7 +100,7 @@ class RestIO(Communicator):
 
         self._session = requests.Session()
         self._connected = False
-        self.base_url = f"http://{self.ip_address}/api/balluff/v1"
+        self.base_url = f"http://{self.ip_address}/"
 
         self._session.headers.update({
             "Accept": "application/json",

@@ -3,6 +3,29 @@ from frappy.core import Module, HasIO, StringType, IntRange, FloatRange, ArrayOf
 from frappy.errors import CommunicationFailedError
 
 
+class BalluffIO(HasIO, Module):
+    '''
+    Balluff IO using JSON_for_IO-Link API
+    '''
+    ioClass = RestIO
+
+    base_path = Parameter('Base path for IOLink API via REST', StringType('iolink/v1'))
+
+    gateway_id = Parameter(
+        'Identification of Balluff gateway',
+        ArrayOf(
+            StructOf(
+                mac_address=StringType(),
+                serial_number=StringType(),
+                product_id=StringType(),
+                product_name=StringType(),
+                hardware_revision=StringType(),
+                firmware_revision=StringType(),
+                product_instance_uri=StringType()
+            )
+        )
+        )
+
 class BalluffPort(HasIO, Module):
     ioClass = RestIO
 
@@ -54,7 +77,8 @@ class BalluffIOLink(HasIO, Module):
     ioClass = RestIO
 
     port_count = Parameter('Number of IO-Link ports', datatype=IntRange(1,16), readonly=True)
-    
+
+
     full_identification = Parameter(
         'Identification of all used ports on Balluff IO-Link',
         datatype=ArrayOf(
