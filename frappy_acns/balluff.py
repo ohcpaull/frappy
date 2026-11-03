@@ -1,131 +1,102 @@
-from .rest import RestIO
-from frappy.core import Module, HasIO, StringType, IntRange, FloatRange, ArrayOf, StructOf, Parameter, nopoll
+#!/usr/bin/env python
+# *****************************************************************************
+# This program is free software; you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation; either version 2 of the License, or (at your option) any later
+# version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+# details.
+#
+# You should have received a copy of the GNU General Public License along with
+# this program; if not, write to the Free Software Foundation, Inc.,
+# 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+#
+# Module authors:
+#   Oliver Paull <oliverp@ansto.gov.au>
+# *****************************************************************************
+"""Balluff-specific additions to the IO-Link driver in IOLink.py.
+
+Everything here uses Balluff's own REST API (/api/balluff/v1), so it only
+works on a Balluff master. The standard JSON Integration API (/iolink/v1) is
+handled in IOLink.py and works on any master that implements it.
+
+Tested on a BNI XG5-538-0B5-R067, firmware 1.4.2.
+"""
+
+from .IOLink import IOLinkMaster
+from frappy.core import Parameter, Property, StringType, FloatRange, StructOf, WARN
 from frappy.errors import CommunicationFailedError
 
 
-class BalluffIO(HasIO, Module):
-    '''
-    Balluff IO using JSON_for_IO-Link API
-    '''
-    ioClass = RestIO
+# Balluff sends diagnostics in small units, e.g. {"value": 24392, "unit": "mV"}.
+# Factor from the unit Balluff sends to the unit of the parameter.
+UNIT_FACTORS = {
+    'mV': 0.001,    # -> V
+    'mA': 0.001,    # -> A
+    'm°C': 0.001,   # -> degC
+    'h': 1,         # -> h
+}
 
-    base_path = Parameter('Base path for IOLink API via REST', StringType('iolink/v1'))
+# JSON key in the /diagnostics reply -> member of BalluffMaster.diagnostics
+DIAGNOSTICS_KEYS = {
+    'supplyVoltage': 'supply_voltage',
+    'supplyCurrent': 'supply_current',
+    'actuatorVoltage': 'actuator_voltage',
+    'actuatorCurrent': 'actuator_current',
+    'internalTemperature': 'internal_temperature',
+    'operatingHoursCounter': 'operating_hours',
+}
 
-    gateway_id = Parameter(
-        'Identification of Balluff gateway',
-        ArrayOf(
-            StructOf(
-                mac_address=StringType(),
-                serial_number=StringType(),
-                product_id=StringType(),
-                product_name=StringType(),
-                hardware_revision=StringType(),
-                firmware_revision=StringType(),
-                product_instance_uri=StringType()
-            )
-        )
-        )
 
-class BalluffPort(HasIO, Module):
-    ioClass = RestIO
-
-    #ioClass.base_url = http://10.157.205.225/api/balluff/v1/
-
-    port_number = Parameter('Port number on Balluff IO-Link', IntRange(1,10))
-    device_alias = Parameter('Alias for Balluff port', StringType())
-    identification = Parameter(
-        'Connected device to Balluff port', 
-        datatype=StructOf(
-            vendor_id=IntRange(),
-            device_id=IntRange(),
-            device_alias=StringType(),
-            vendor_name=StringType(),
-            vendor_text=StringType(),
-            product_name=StringType(),
-            product_id=StringType(),
-            product_text=StringType(),
-            serial_number=StringType(),
-            firmware_revision=StringType()
-        ),
-        readonly=True
-    )
-
-    @nopoll
-    def read_identification(self):
-        url = self.io._make_url(f'/devices/{self.device_alias}/identification')
-        response = self.io.get(url)
-
+def parse_diagnostics(reply):
+    """/api/balluff/v1/diagnostics reply -> dict for BalluffMaster.diagnostics (V, A, degC, h)."""
+    result = {}
+    for key, name in DIAGNOSTICS_KEYS.items():
         try:
-            return {
-                "vendor_id": int(response["vendorId"]),
-                "device_id": int(response["deviceId"]),
-                "device_alias": str(response["deviceAlias"]),
-                "vendor_name": str(response["vendorName"]),
-                "vendor_text": str(response["vendorText"]),
-                "product_name": str(response["productName"]),
-                "product_text": str(response["productText"]),
-                "serial_number": str(response["serialNumber"]),
-                "firmware_revision": str(response["firmwareRevision"]),
-            }
-        except(KeyError, TypeError, ValueError) as exc:
-            raise CommunicationFailedError(
-                f"Invalid IO-Link identifaction response: {response!r}"
-            )
+            item = reply[key]
+            result[name] = item['value'] * UNIT_FACTORS[item['unit']]
+        except (KeyError, TypeError) as exc:
+            # also raised for a unit not in UNIT_FACTORS, rather than guessing
+            raise CommunicationFailedError(f'unexpected {key} in Balluff diagnostics: {reply!r}') from exc
+    return result
 
 
-class BalluffIOLink(HasIO, Module):
-    ioClass = RestIO
+class BalluffMaster(IOLinkMaster):
+    """IOLinkMaster plus the diagnostics only Balluff's own API has.
 
-    port_count = Parameter('Number of IO-Link ports', datatype=IntRange(1,16), readonly=True)
+    diagnostics: sensor supply and actuator supply voltage and current,
+    internal temperature and operating hours. status: WARN when the master
+    reports its own health as anything other than NORMAL. Everything else,
+    including the port scan, comes unchanged from IOLinkMaster.
+    """
+    balluff_path = Property("root of Balluff's own REST API", StringType(), default='/api/balluff/v1')
 
-
-    full_identification = Parameter(
-        'Identification of all used ports on Balluff IO-Link',
-        datatype=ArrayOf(
-            StructOf(
-            vendor_id=IntRange(),
-            device_id=IntRange(),
-            port_number = IntRange(),
-            device_alias=StringType(),
-            vendor_name=StringType(),
-            vendor_text=StringType(),
-            product_name=StringType(),
-            product_id=StringType(),
-            product_text=StringType(),
-            serial_number=StringType(),
-            firmware_revision=StringType()
-        )),
-        readonly=True
+    diagnostics = Parameter(
+        'supply, actuator and temperature diagnostics of the master',
+        StructOf(
+            supply_voltage=FloatRange(unit='V'),
+            supply_current=FloatRange(unit='A'),
+            actuator_voltage=FloatRange(unit='V'),
+            actuator_current=FloatRange(unit='A'),
+            internal_temperature=FloatRange(unit='degC'),
+            operating_hours=FloatRange(unit='h'),
+        ),
     )
 
-    def read_full_identification(self):
-        #url = self.io._make_url(f'/devices/identification')
-        response = self.io.get('/devices/identification')
-        self.log.info(f'number of ports is {len(response)}')
-        ident_array = []
-        for item in response:
-            try:
-                #device_alias = item["deviceAlias"]
+    def read_diagnostics(self):
+        return parse_diagnostics(self.io.get(f'{self.balluff_path}/diagnostics'))
 
-
-                ident_array.append({
-                    "vendor_id": int(item["vendorId"]),
-                    "device_id": int(item["deviceId"]),
-                    "port_number": int(item["portNumber"]),
-                    "device_alias": str(item["deviceAlias"]),
-                    "vendor_name": str(item["vendorName"]),
-                    "vendor_text": str(item["vendorText"]),
-                    "product_name": str(item["productName"]),
-                    "product_id": str(item["productId"]),
-                    "product_text": str(item["productText"]),
-                    "serial_number": str(item["serialNumber"]),
-                    "firmware_revision": str(item["firmwareRevision"]),
-                })
-            except(KeyError, TypeError, ValueError) as exc:
-                raise CommunicationFailedError(
-                    f"Invalid IO-Link identifaction response: {response!r}"
-                )
-
-        #self.log.info(response)
-        return ident_array
-
+    def read_status(self):
+        reply = self.io.get(f'{self.balluff_path}/diagnostics/health')
+        try:
+            health = str(reply['health'])
+        except (KeyError, TypeError) as exc:
+            raise CommunicationFailedError(f'unexpected health reply: {reply!r}') from exc
+        # Only 'NORMAL_0' has been seen so far. Anything else means the master
+        # itself reports a problem.
+        if not health.startswith('NORMAL'):
+            return WARN, f'master health: {health}'
+        return super().read_status()

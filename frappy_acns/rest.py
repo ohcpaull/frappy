@@ -18,30 +18,40 @@
 #   Oliver Paull <oliverp@ansto.gov.au>
 # *****************************************************************************
 
-from frappy.core import Communicator, Property, Parameter, StringType, FloatRange, IntRange, BoolType
-from frappy.lib import parse_host_port
-from frappy.errors import CommunicationFailedError, ImpossibleError
+from frappy.core import Communicator, Command, Property, Parameter, StringType, FloatRange, BoolType
+from frappy.errors import BadValueError, CommunicationFailedError, ConfigError
+import json
 import requests, threading
 from typing import Any
 from urllib.parse import urljoin
 
+
+class HTTPStatusError(CommunicationFailedError):
+    """The server answered, but with an HTTP error status (4xx or 5xx).
+
+    The reply is kept on the exception, so callers can look inside it:
+
+      exc.status_code   e.g. 400
+      exc.body          the decoded JSON reply, or the raw text if it was not JSON
+
+    (SECoPError stores keyword arguments as attributes, so nothing else is
+    needed here.) SECoP clients still see a plain CommunicationFailed error.
+    """
+
+
 class RestIO(Communicator):
-    uri = Property("""uri for serial connection
+    uri = Property("""address of the REST server
 
                    one of the following:
 
-                   - ``tcp://<host address>:<portnumber>`` (see :class:`frappy.lib.asynconn.AsynTcp`)
+                   - ``http://<host>[:<port>]`` or ``https://<host>[:<port>]``
 
-                   - ``serial://<serial device>?baudrate=<value>...`` (see :class:`frappy.lib.asynconn.AsynSerial`)
+                   - ``tcp://<host>:<port>``, treated as ``http://``
                    """, datatype=StringType())
 
-    #ip_address = Property('IP address for connection', datatype=StringType())
-
-    #port = Property('Port of the TCP connection', datatype=IntRange())
-
-    base_url = Parameter('Base URL of the REST API',
+    base_url = Parameter('Base URL of the REST API, built from uri',
                          datatype=StringType(),
-                         readonly=False)
+                         default='')
 
     is_connected = Parameter('connection state', datatype=BoolType(), readonly=False, default=False,
                              update_unchanged='never')
@@ -64,62 +74,59 @@ class RestIO(Communicator):
         default=True,
     )
 
-    username = Parameter(
+    # Properties with export=False, so SECoP clients can never read them.
+    username = Property(
         "HTTP basic-authentication username",
         datatype=StringType(),
-        readonly=False,
         default="",
+        export=False,
     )
 
-    password = Parameter(
+    password = Property(
         "HTTP basic-authentication password",
         datatype=StringType(),
-        readonly=False,
         default="",
-    )
-
-    debug_http = Parameter(
-        "HTTP debugging",
-        datatype=BoolType(),
-        default=False
+        export=False,
     )
 
     def initModule(self):
         super().initModule()
 
-        if self.uri.startswith('tcp://'):
-            uri = self.uri[6:]
-            self.ip_address, self.port = parse_host_port(uri)
-            #self.ip_address = str(ip_address)
-            #self.log.info(f'configured IP = {self.ip_address}')
-            #self.port = int(port)
-        else:
-            raise ImpossibleError('uri needs to be of type tcp:// for Rest API.')
+        # Accept http:// and https://, and tcp://host:port for older cfg files.
+        scheme, _, address = self.uri.partition('://')
+        if scheme == 'tcp':
+            scheme = 'http'
+        if scheme not in ('http', 'https') or not address:
+            raise ConfigError(
+                f'uri must look like http://<host>[:<port>], not {self.uri!r}'
+            )
+        # The trailing '/' makes urljoin() in _make_url() append paths
+        # rather than replace the last part of the URL.
+        self.base_url = f"{scheme}://{address.rstrip('/')}/"
 
         self._lock = threading.RLock()
 
         self._session = requests.Session()
         self._connected = False
-        self.base_url = f"http://{self.ip_address}/"
 
         self._session.headers.update({
             "Accept": "application/json",
             "User-Agent": "Frappy-RestIO/1.0",
         })
+        # Ignore the http_proxy/no_proxy environment variables. The ANSTO
+        # no_proxy=10.* is not understood by requests, so without this every
+        # request to a 10.x device would go to the web proxy.
         self._session.trust_env = False
-        
+
         if self.username:
             self._session.auth = (
                 self.username,
                 self.password,
             )
 
-        # Ensure joining paths behaves consistently.
-        self._base_url = self.base_url.rstrip("/") + "/"
-
         self.log.info(
             "REST communicator configured for %s",
-            self._base_url,
+            self.base_url,
         )
 
     def shutdownModule(self):
@@ -129,12 +136,7 @@ class RestIO(Communicator):
             session.close()
 
         self._connected = False
-
-        try:
-            super().shutdownModule()
-        except AttributeError:
-            # Some Frappy versions may not implement this hook.
-            pass
+        super().shutdownModule()
 
     def read_is_connected(self):
         """Return whether the most recent REST request succeeded."""
@@ -144,7 +146,7 @@ class RestIO(Communicator):
     def _make_url(self, path: str) -> str:
         ''' Combine base URL and API path'''
         return urljoin(
-            self._base_url,
+            self.base_url,
             path.lstrip("/")
         )
 
@@ -158,12 +160,20 @@ class RestIO(Communicator):
 
         url = self._make_url(path)
 
+        # comlog: '>' for what is sent, '<' for what comes back, as in StringIO.
+        # Shown when frappy-server runs with -v.
+        if json_body is not None:
+            self.comLog('> %s %s %s', method, url, json.dumps(json_body))
+        else:
+            self.comLog('> %s %s', method, url)
+
         with self._lock:
             try:
                 response = self._session.request(
-                    method=method, 
+                    method=method,
                     url=url,
                     params=params,
+                    data=data,
                     json=json_body,
                     headers=headers,
                     timeout=float(self.timeout),
@@ -181,7 +191,7 @@ class RestIO(Communicator):
                 self._connected = False
 
                 raise CommunicationFailedError(
-                    'No connection to REST API'
+                    f'No connection to REST API at {self.base_url}'
                 ) from exc
 
             except requests.RequestException as exc:
@@ -191,33 +201,29 @@ class RestIO(Communicator):
                     f'REST request failed. {method} {url}: {exc}'
                 ) from exc
 
+        # The server answered, so it is reachable, even if the answer is an
+        # HTTP error below.
         self._connected = True
 
-        
+        self.comLog('< %d %s', response.status_code, response.text[:500])
 
-        if expected_status is not None:
+        if expected_status is None:
+            ok = response.ok    # any 2xx or 3xx
+        else:
             if isinstance(expected_status, int):
                 expected_status = (expected_status,)
-                
-            if response.status_code not in tuple(expected_status):
-                raise CommunicationFailedError(
-                    self._format_http_error(
-                        method,
-                        url,
-                        response,
-                    )
-                )
-        else:
-            try:
-                response.raise_for_status()
-            except requests.HTTPError as exc:
-                raise CommunicationFailedError(
-                    self._format_http_error(
-                        method,
-                        url,
-                        response,
-                    )
-                ) from exc
+            ok = response.status_code in expected_status
+
+        if not ok:
+            raise HTTPStatusError(
+                self._format_http_error(
+                    method,
+                    url,
+                    response,
+                ),
+                status_code=response.status_code,
+                body=self._decode_body(response),
+            )
 
         # A successful DELETE, PUT, or POST may legitimately return no body.
         if response.status_code == 204 or not response.content:
@@ -243,16 +249,15 @@ class RestIO(Communicator):
             except requests.JSONDecodeError:
                 result = response.text
 
-        if self.debug_http:
-            self.log.debug(
-                "HTTP %s %s returned %d: %r",
-                method,
-                url,
-                response.status_code,
-                result,
-            )
-
         return result
+
+    @staticmethod
+    def _decode_body(response: requests.Response) -> Any:
+        """The reply body as JSON if possible, else as text (for error replies)."""
+        try:
+            return response.json()
+        except requests.JSONDecodeError:
+            return response.text
 
     @staticmethod
     def _format_http_error(
@@ -330,31 +335,18 @@ class RestIO(Communicator):
             expected_status=(200, 202, 204),
         )
 
-    def communicate(self, request: dict[str, Any]) -> Any:
-        """Generic Communicator-compatible dispatcher.
+    @Command(StringType(), result=StringType())
+    def communicate(self, command):
+        """send 'GET <path>' and return the reply as JSON text (for debugging)
 
-        Prefer get(), post(), put(), patch(), and delete() in device drivers.
+        e.g. 'GET /iolink/v1/devices'. Only GET is allowed, so a SECoP client
+        can look at the server but never change anything on it.
+        Drivers call get(), post(), ... directly instead.
         """
-
-        if not isinstance(request, dict):
-            raise TypeError(
-                "RestIO.communicate() expects a dictionary"
-            )
-
-        request = dict(request)
-
-        try:
-            method = request.pop("method")
-            path = request.pop("path")
-        except KeyError as exc:
-            raise ValueError(
-                "REST request requires 'method' and 'path'"
-            ) from exc
-
-        return self.request(
-            method,
-            path,
-            **request,
-        )
-
+        # Communicator.communicate is a SECoP command taking and returning a
+        # string, so this keeps that signature.
+        method, _, path = command.strip().partition(' ')
+        if method.upper() != 'GET' or not path.strip():
+            raise BadValueError("expected 'GET <path>'")
+        return json.dumps(self.get(path.strip()))
 
