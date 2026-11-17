@@ -164,7 +164,8 @@ class TECPower(TECBase):
     value = Parameter('TEC power', datatype=FloatRange(0, 120, unit='W'), readonly=True)
     voltage = Parameter('TEC voltage', datatype=FloatRange(0, 20, unit='V'), readonly=False)
     current = Parameter('TEC current', datatype=FloatRange(0, 6, unit='A'), readonly=False)
-
+    sink_temp = Parameter('TEC Heat sink temperature', datatype=FloatRange(unit="deg C"), readonly=True)
+    
     def read_value(self):
         return (
             self.read_voltage() * self.read_current()
@@ -175,6 +176,9 @@ class TECPower(TECBase):
 
     def read_current(self):
         return self.io.communicate(1020, self.address, self.channel)
+
+    def read_sink_temp(self):
+        return self.io.communicate(1001, self.address,self.channel)
 
 
 class SamplePosition(TECDrivable):
@@ -198,6 +202,7 @@ class SamplePosition(TECDrivable):
     def write_target(self, value):
         #self.enable_loop(self.address, self.channel)
         self.io.set(3000, self.address, self.channel, value)
+        self._driving = True
         self.status = BUSY, 'target changed'
         return value
 
