@@ -406,7 +406,22 @@ class EPOS4Base(HasIO, Readable):
     # -- polling -----------------------------------------------------------
     def doPoll(self):
         """Refresh every published parameter from one Modbus transaction."""
-        fields = self._refresh_fields()
+        try:
+            fields = self._refresh_fields()
+        except Exception as e:
+            # None of the assignments below happen, so without this value,
+            # velocity, position etc. would keep their last values as if still
+            # valid - also in modules mirroring them through callbacks (e.g.
+            # tumbler.TumblerPosition) - and status would only get the error
+            # from the next slow poll of read_status, up to slowinterval
+            # later. Mark them all as failed now instead; the next good poll
+            # clears the errors. Re-raised so the poller logs it.
+            for pname in ('statusword', 'drive_state', 'error_code',
+                          'mode_display', 'position', 'velocity',
+                          'velocity_demand', 'current', 'torque',
+                          'value', 'status'):
+                self.announceUpdate(pname, err=e)
+            raise
         sw = fields['read_status_word']
         _, state = StatusControl.get_state(sw)
         self.statusword = sw
