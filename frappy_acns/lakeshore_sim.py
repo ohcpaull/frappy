@@ -45,15 +45,17 @@ outputs follow the control error.  It is deliberately crude -- enough to see
 BUSY -> IDLE transitions, ramps and plausible heater readings, not a real
 cryostat model.
 
-Channel / loop wiring matches ``cfg/sim_CF-17_cfg.py``:
+Channel / loop wiring (CF-17 and CF-11 differ only in input C, set with the
+``hot_stick_loop`` property):
 
     input A  <- loop 1 (heater output 1)   T_HEx
     input B  <- loop 2 (heater output 2)   T_cold_probe    cold sample stick
-    input C  <- loop 2                     T_hot_probe     hot sample stick
+    input C  <- loop ``hot_stick_loop``    T_hot_probe     hot sample stick
+                (2 on CF-17, the default; 1 on CF-11)
     input D  <- no loop                    T_cold_head     (free running)
 
-CF-17 has a single sample-stick port: either the cold stick (input B) or the
-hot stick (input C) is physically inserted, never both.  The ``stick`` parameter
+CF-17 and CF-11 have a single sample-stick port: either the cold stick (input
+B) or the hot stick (input C) is inserted, never both.  The ``stick`` parameter
 selects which one; the other input then reports as a disconnected sensor
 (``KRDG?`` -> 0, ``RDGST?`` -> 160), which the driver surfaces as an ERROR
 status.  Inputs A and D are always connected.
@@ -63,11 +65,13 @@ import math
 import random
 import time
 
-from frappy.core import Communicator, Parameter, FloatRange, StringType
+from frappy.core import Communicator, Parameter, Property, FloatRange, IntRange, \
+    StringType
 from frappy.errors import RangeError
 
 
-# input channel -> control loop that drives it (None == free running)
+# input channel -> control loop that drives it (None == free running);
+# the entry for C is replaced by the hot_stick_loop property in earlyInit
 CH_LOOP = {'A': 1, 'B': 2, 'C': 2, 'D': None}
 # control loop -> the input channel its heater output mainly acts on
 LOOP_MAIN_CH = {1: 'A', 2: 'B'}
@@ -96,7 +100,10 @@ class Ls336Sim(Communicator):
                       datatype=FloatRange(0, unit='K'), default=0.02, readonly=False)
     pollinterval = Parameter('advance interval', datatype=FloatRange(0.1),
                              default=1.0, readonly=False)
+    hot_stick_loop = Property('control loop that drives the hot-stick input C '
+                              '(2 on CF-17, 1 on CF-11)', IntRange(1, 2), default=2)
 
+    _ch_loop = None    # dict: channel letter -> loop driving it (CH_LOOP + hot_stick_loop)
     _temp = None       # dict: channel letter -> current temperature / K
     _setp = None       # dict: loop number -> setpoint / K
     _range = None      # dict: loop number -> heater range (0..3, 0 == off)
@@ -105,6 +112,7 @@ class Ls336Sim(Communicator):
 
     def earlyInit(self):
         super().earlyInit()
+        self._ch_loop = dict(CH_LOOP, C=self.hot_stick_loop)
         self._temp = {'A': 295.0, 'B': 295.0, 'C': 295.0, 'D': self.coldhead}
         self._setp = {1: 295.0, 2: 295.0}
         self._range = {1: 0, 2: 0}
@@ -122,7 +130,7 @@ class Ls336Sim(Communicator):
         dt = min(dt, 5.0)  # never take a huge single step
 
         disconnected = self._disconnected()
-        for ch, loop in CH_LOOP.items():
+        for ch, loop in self._ch_loop.items():
             if ch in disconnected:
                 # no sensor: let the internal state drift gently to ambient so a
                 # re-inserted stick starts from a sensible reading (the KRDG?/
@@ -140,11 +148,15 @@ class Ls336Sim(Communicator):
             self._temp[ch] = max(0.0, t)
 
         for out in (1, 2):
-            # the input this loop actually regulates (loop 2 follows the stick)
+            # the input this loop regulates: its main input, or else the
+            # inserted stick's input if that is wired to this loop (CF-17: the
+            # hot stick on loop 2). With neither connected the heater is off.
             ch = LOOP_MAIN_CH[out]
             if ch in disconnected:
                 ch = STICK_CHANNEL[self.stick]
-            if self._range[out] > 0:
+                if self._ch_loop[ch] != out:
+                    ch = None
+            if ch and self._range[out] > 0:
                 err = self._setp[out] - self._temp[ch]
                 self._htr[out] = min(100.0, max(0.0, 3.0 * err + 5.0))
             else:
