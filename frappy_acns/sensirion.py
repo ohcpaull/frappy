@@ -460,7 +460,7 @@ class MassFlowSensor(HasIO, Readable):
         self.read_gas_ID()
         self.read_units()
         self.read_conductivity()
-        if isinstance(self.target):
+        if 'target' in self.parameters:  # MassFlowController only
             self.read_target()
 
 
