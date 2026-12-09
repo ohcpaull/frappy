@@ -3,8 +3,9 @@
 from frappy.core import Readable, Writable, Parameter, Communicator, Module, FloatRange, HasIO, StringIO, Property, StringType, \
     IDLE, BUSY, WARN, Drivable, IntRange, BoolType
 from frappy.lib import parse_host_port
-from frappy.errors import CommunicationFailedError
-from mecom import MeComTcp
+from frappy.errors import CommunicationFailedError, ConfigError, HardwareError
+from mecom import MeComTcp, ResponseException, ResponseTimeout, ConnectionFailed, WrongChecksum
+from mecom.exceptions import WrongResponseSequence
 import time
 
 
@@ -55,21 +56,36 @@ class MeComIO(Communicator):
                    - ``serial://<serial device>?baudrate=<value>...`` (see :class:`frappy.lib.asynconn.AsynSerial`)
                    """, datatype=StringType())
     
+    timeout = Property('timeout for a reply, and for connecting', FloatRange(0.1, 60, unit='s'), default=2)
+    reconnect_interval = Property('seconds between connection attempts while the TECs are unreachable',
+                                  FloatRange(0, 600, unit='s'), default=5)
+
     identification = [('100', '1161')]  # MeCom sends '1161' on connect, and the reply is checked to match the regexp '1161'
     default_settings = {'port': 50000, 'baudrate': 57600}
     min_request_interval = 0.02  # MeCom requires a wait time of 50 ms between commands
 
     def initModule(self):
         super().initModule()
-        if self.uri.startswith('tcp://'):
-            uri = self.uri[6:]
-        host, port = parse_host_port(uri)
+        if not self.uri.startswith('tcp://'):
+            raise ConfigError(f'{self.uri!r}: only tcp://<host>:<port> is supported')
+        host, port = parse_host_port(self.uri[6:], self.default_settings['port'])
+        # connect=False: the node starts even when the TECs are off. pyMeCom
+        # connects on the first query, and reconnects after a power cycle or
+        # any other lost connection (see MeComCommon in pyMeCom).
         self.mc = MeComTcp(
-            ipaddress = host,
-            ipport = port,
+            ipaddress=host,
+            ipport=port,
+            timeout=self.timeout,
+            connect=False,
+            reconnect_interval=self.reconnect_interval,
+            logger=self.log,
         )
 
         self._last_request = 0
+
+    def shutdownModule(self):
+        super().shutdownModule()
+        self.mc.stop()
 
     def _wait(self):
         now = time.monotonic()
@@ -103,21 +119,31 @@ class MeComIO(Communicator):
                                                f' does not match {regexp!r}')
 
     def communicate(self, parameter, address, channel):
-        self._wait()
-        return self.mc.get_parameter(
-            parameter_id=parameter,
-            address=address,
-            parameter_instance=channel
-        )
+        return self._mecom(self.mc.get_parameter, parameter_id=parameter, address=address,
+                           parameter_instance=channel)
 
     def set(self, parameter, address, channel, value):
+        self._mecom(self.mc.set_parameter, parameter_id=parameter, address=address,
+                    parameter_instance=channel, value=value)
+
+    def _mecom(self, func, **kwds):
+        """call a pyMeCom function, raising pyMeCom errors as SECoP errors
+
+        Without this, Frappy logs any non-SECoP exception with a traceback, as
+        a programming error. CommunicationFailedError is logged once per
+        outage, and 'o.k.' once the TECs answer again.
+        """
         self._wait()
-        self.mc.set_parameter(
-            parameter_id=parameter,
-            address=address,
-            parameter_instance=channel,
-            value=value
-        )
+        try:
+            return func(**kwds)
+        except ConnectionFailed as e:
+            raise CommunicationFailedError(str(e)) from e
+        except ResponseTimeout as e:
+            raise CommunicationFailedError(f'no reply from TEC {kwds["address"]}') from e
+        except (WrongChecksum, WrongResponseSequence) as e:
+            raise CommunicationFailedError(f'bad reply from TEC {kwds["address"]}: {e!r}') from e
+        except ResponseException as e:  # the TEC answered with an error
+            raise HardwareError(str(e)) from e
 
 
 class TECBase(HasIO, Readable):

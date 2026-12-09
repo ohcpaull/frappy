@@ -18,4 +18,4 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-mecom = { git = "https://github.com/meerstetter/pyMeCom.git" }
+mecom = { git = "ssh://git@gitlab.nbi.ansto.gov.au/se/pymecom.git", branch = "master" }

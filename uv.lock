@@ -164,7 +164,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "dataclasses", specifier = ">=0.8" },
-    { name = "mecom", git = "https://github.com/meerstetter/pyMeCom.git" },
+    { name = "mecom", git = "ssh://git@gitlab.nbi.ansto.gov.au/se/pymecom.git?branch=master" },
     { name = "mlzlog", specifier = ">=0.2.0" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pymodbustcp", specifier = ">=0.3.0" },
@@ -196,7 +196,7 @@ wheels = [
 [[package]]
 name = "mecom"
 version = "1.1"
-source = { git = "https://github.com/meerstetter/pyMeCom.git#532d6c180b7f20589fc3c06567674b3fb59011ac" }
+source = { git = "ssh://git@gitlab.nbi.ansto.gov.au/se/pymecom.git?branch=master#c1ae27a14a64c3edd0dd59556f4ef6e484838fd1" }
 dependencies = [
     { name = "pyserial" },
 ]
