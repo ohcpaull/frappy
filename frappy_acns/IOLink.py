@@ -504,17 +504,14 @@ class BalluffPressureSensor(IOLinkDevice):
     value = Parameter('Pressure measured at IO-Link device', FloatRange(unit='mbar'))
 
     def decode(self, data):
-        multiplier = 0.001
-        value_16bit = (data[0] << 8) | data[1]
-        value_13bit = ((value_16bit & 0x7FFC) >> 2) - int(2**(13)/3) # take 13 bits as integer, and subtract 1/3 of the \
-        # integer range to shift scale between -1 bar -> 2bar 
+        """Pressure from the first two bytes of the process data.
 
-        sign = (value_16bit & 0x8000) >> 15 # take first bit as sign
-
-        if sign == 1:
-            val = value_13bit - (1 << 14)
-
-        return val * multiplier
+        The sensor's IODD (as decoded by the master) puts a signed 14-bit
+        pressure in the upper bits and two switching-output bits below, e.g.
+        [255, 212] -> -11. The unit is taken as mbar: 1 mbar steps fit the
+        -1..2 bar range in 14 bits. Check both against the sensor's display.
+        """
+        return float(int.from_bytes(data[0:2], 'big', signed=True) >> 2)
 
     @staticmethod
     def from_twos_complement(value, bits=16):
