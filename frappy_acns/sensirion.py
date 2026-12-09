@@ -44,8 +44,8 @@ MISO response frames are similar in construction but include a status byte
 
 Reference: Sensirion SFC5xxx SHDLC Interface Reference V1.9
 '''
-from frappy.core import BytesIO, HasIO, Drivable, Readable, Parameter, StringType, IntRange, FloatRange, IDLE, WARN, ERROR,Command, \
-    ArrayOf, StructOf
+from frappy.core import BytesIO, HasIO, Drivable, Readable, Parameter, StringType, IntRange, FloatRange, \
+    IDLE, WARN, ERROR, BUSY, Command, ArrayOf, StructOf
 from frappy import datatypes
 from frappy.errors import CommunicationFailedError, HardwareError, RangeError
 from dataclasses import dataclass, replace
@@ -369,6 +369,12 @@ class MassFlowSensor(HasIO, Readable):
         return struct.unpack('>f', reply)[0]
 
     def read_status(self):
+        return self._device_status()
+
+    def _device_status(self):
+        # Not inside read_status, so MassFlowController.read_status can use it
+        # without super(): a wrapped super().read_status() would announce the
+        # device status first, and clients would see it flicker during a dose.
         # 0xD2 returns u32 device state register + u8 boot error (manual 5.1.3)
         reply = self.io.query(COMMANDS['read_status'])
         state_register, boot_error = struct.unpack('>IB', reply)
@@ -468,25 +474,85 @@ class MassFlowController(MassFlowSensor, Drivable):
 
     target = Parameter('Target flow rate', FloatRange(unit='slm'))
 
+    # A running dose_volume: time.time() at which it ends (None: no dose), and
+    # its description for the status text. The poll ends the dose (read_status).
+    _dose_end = None
+    _dose_text = ''
+    DOSE_POLL_INTERVAL = 0.25  # s, poll interval during a dose: the end is this precise
+
     def read_target(self):
         reply = self.io.query(COMMANDS['read_setpoint'])
         return struct.unpack('>f', reply)[0]
 
     def write_target(self, target):
+        # setpoint first: if the write fails, a running dose still ends on time
+        result = self._set_setpoint(target)
+        if self._dose_end is not None:
+            self._clear_dose()
+            self.log.info('dose cancelled: new target %g', target)
+        return result
+
+    def _set_setpoint(self, flow):
         # replace() makes a copy, so the shared COMMANDS entry is not modified
-        cmd = replace(COMMANDS['write_setpoint'], data=struct.pack('>f', target))
+        cmd = replace(COMMANDS['write_setpoint'], data=struct.pack('>f', flow))
         self.io.query(cmd)  # reply has no data
         return self.read_target()
 
-    @Command()
+    def read_status(self):
+        if self._dose_end is not None and time.time() >= self._dose_end:
+            # if this raises, the dose is still running and the next poll tries again
+            self._set_setpoint(0)
+            self._clear_dose()
+            self.log.info('dose finished')
+        status = self._device_status()
+        if self._dose_end is None:
+            return status
+        text = f'{self._dose_text}, {max(0, self._dose_end - time.time()):.0f} s left'
+        if status[0] >= ERROR:
+            return ERROR, f'{status[1]} ({text})'
+        if status[1]:  # e.g. the missing gas pressure warning
+            text = f'{text} ({status[1]})'
+        return BUSY, text
+
+    def _clear_dose(self):
+        self._dose_end = None
+        self.setFastPoll(False)
+
+    @Command(StructOf(volume=FloatRange(0, unit='sl'), dose_time=FloatRange(0, unit='min')))
     def dose_volume(self, volume, dose_time):
+        '''Dose <volume> standard litres of gas over <dose_time> minutes.
+
+        Sets target to volume / dose_time and returns at once. status is BUSY
+        until the dose ends, then target is set to 0. The dose ends early on
+        stop, a new target or another dose_volume. It runs at a constant
+        setpoint, so the dosed volume is only right if the flow reaches the
+        setpoint quickly and the setpoint is within the calibration's range.
         '''
-        Dose volume of gas over a given amount of time. Volume is in standard litres and time
-        is in minutes.
-        '''
+        if volume <= 0 or dose_time <= 0:
+            raise RangeError('volume and dose_time must be > 0')
         flow_rate = volume / dose_time
+        with self.accessLock:
+            self._set_setpoint(flow_rate)
+            self._dose_end = time.time() + dose_time * 60
+            self._dose_text = f'dosing {volume:g} sl at {flow_rate:g} slm'
+            self.setFastPoll(True, self.DOSE_POLL_INTERVAL)
+        self.log.info('%s for %g min', self._dose_text, dose_time)
+        self.read_status()  # show BUSY now
 
-        self.write_target(flow_rate)
-        time.sleep(dose_time)
+    def stop(self):
+        '''End a running dose_volume now (target 0). No effect otherwise.'''
+        with self.accessLock:
+            if self._dose_end is None:
+                return
+            self._set_setpoint(0)
+            self._clear_dose()
+        self.log.info('dose stopped')
+        self.read_status()
 
-        self.write_target(0)
+    def shutdownModule(self):
+        # don't leave gas flowing after the server is gone
+        if self._dose_end is not None:
+            try:
+                self._set_setpoint(0)
+            except Exception as e:
+                self.log.error('could not end the dose at shutdown: %r', e)
