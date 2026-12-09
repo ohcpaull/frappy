@@ -544,10 +544,14 @@ class Unistat405(HasConvergence, UnistatMixin, Drivable):
         if bits & (1 << Status1.WARNING):
             self.read_warning_number()
             return WARN, f'device warning {self.warning_number}'
-        if not bits & (1 << Status1.NO_RESTART) and self._seen_running:
+        # A restart is the 'no restart' bit going from set to clear. Only a set
+        # bit counts as 'seen running': doPoll calls read_status twice with the
+        # same bits, and the clear bit of the very first read is not a restart.
+        if bits & (1 << Status1.NO_RESTART):
+            self._seen_running = True
+        elif self._seen_running:
             return WARN, ('the thermostat restarted - settings written over PB '
                           'are not retained across a power interruption')
-        self._seen_running = True
         if not bits & (1 << Status1.CONTROL_ACTIVE):
             return IDLE, 'temperature control off'
         return HasConvergence.read_status(self)
