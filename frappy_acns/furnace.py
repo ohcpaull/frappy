@@ -19,8 +19,6 @@
 # *****************************************************************************
 
 from frappy.core import Parameter, HasIO, Readable, FloatRange
-
-from frappy.modules import Parameter
 from frappy import datatypes
 from .modbusTCP import ModbusIO, RegisterDef
 
@@ -28,28 +26,23 @@ from .modbusTCP import ModbusIO, RegisterDef
 TAG_MAP = {
     "read_temp": RegisterDef(
         address = 1,
-        datatype=datatypes.UInt16, 
-        encode=ModbusIO.u16_to_registers, 
+        datatype=datatypes.UInt16,
+        encode=ModbusIO.u16_to_registers,
         decode=ModbusIO.registers_to_u16),
     "read_setpoint": RegisterDef(
         address = 2,
         datatype=datatypes.UInt16,
-        encode=ModbusIO.u16_to_registers, 
+        encode=ModbusIO.u16_to_registers,
         decode=ModbusIO.registers_to_u16),
     "read_ramp_setpoint": RegisterDef(
         address = 21,
         datatype=datatypes.UInt16,
-        encode=ModbusIO.u16_to_registers, 
+        encode=ModbusIO.u16_to_registers,
         decode=ModbusIO.registers_to_u16),
     "read_output_power": RegisterDef(
         address = 3,
         datatype=datatypes.UInt16,
-        encode=ModbusIO.u16_to_registers, 
-        decode=ModbusIO.registers_to_u16),
-    "read_output_power": RegisterDef(
-        address = 3,
-        datatype=datatypes.UInt16,
-        encode=ModbusIO.u16_to_registers, 
+        encode=ModbusIO.u16_to_registers,
         decode=ModbusIO.registers_to_u16),
 }
 
@@ -62,18 +55,24 @@ class West4100(HasIO, Readable):
     ramp_setpoint = Parameter('Working setpoint', FloatRange())
     output_power = Parameter('Power output in %', FloatRange(min=0, max=100))
 
+    # ModbusIO.communicate() returns the decoded value: for one u16 register
+    # a single int, not a list.
+
+    def read_value(self):
+        return self.read_temperature()
+
     def read_temperature(self):
-        response = self.communicate(TAG_MAP["read_temp"])[0]
+        response = self.communicate(TAG_MAP["read_temp"])
         return response
 
     def read_setpoint(self):
-        response = self.communicate(TAG_MAP["read_setpoint"])[0]
+        response = self.communicate(TAG_MAP["read_setpoint"])
         return response
 
     def read_ramp_setpoint(self):
-        response = self.communicate(TAG_MAP["read_ramp_setpoint"])[0]
+        response = self.communicate(TAG_MAP["read_ramp_setpoint"])
         return response
 
     def read_output_power(self):
-        response = self.communicate(TAG_MAP["read_output_power"])[0]
+        response = self.communicate(TAG_MAP["read_output_power"])
         return response
