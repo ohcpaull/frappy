@@ -39,6 +39,10 @@ import socket
 import socketserver
 import threading
 
+from frappy.core import BoolType, Parameter, Property, StringType
+from frappy.errors import ConfigError
+from frappy_acns.simserver import LineProtocol, SimServer
+
 # gauss per amp - a made-up but plausible electromagnet, giving roughly
 # +/-14 kG at the full 140 A of the 80V140A configuration
 GAUSS_PER_AMP = 100.0
@@ -140,23 +144,19 @@ class FakeSupply:
         self._thread.join(timeout=2)
 
 
-class CaylarHandler(socketserver.StreamRequestHandler):
-    """One connected client.  One request line in, one reply line out."""
+class CaylarResponder:
+    """The command set: one request line in, one reply line out.
 
-    @property
-    def supply(self):
-        return self.server.supply
+    Subclasses provide ``supply`` (a :class:`FakeSupply`).
+    """
+    supply = None
 
-    def handle(self):
-        for raw in self.rfile:
-            line = raw.decode('ascii', 'replace').strip()
-            if not line:
-                continue
-            try:
-                reply = self.respond(line)
-            except Exception as err:  # pylint: disable=broad-except
-                reply = f'WRONGCOMMAND ({err})'
-            self.wfile.write((reply + '\n').encode('ascii'))
+    def reply_to(self, line):
+        """respond(), with any error answered as WRONGCOMMAND"""
+        try:
+            return self.respond(line)
+        except Exception as err:  # pylint: disable=broad-except
+            return f'WRONGCOMMAND ({err})'
 
     def respond(self, line):
         fields = line.split()
@@ -383,6 +383,20 @@ class CaylarHandler(socketserver.StreamRequestHandler):
             return None
 
 
+class CaylarHandler(CaylarResponder, socketserver.StreamRequestHandler):
+    """One connected client of the standalone CaylarServer."""
+
+    @property
+    def supply(self):
+        return self.server.supply
+
+    def handle(self):
+        for raw in self.rfile:
+            line = raw.decode('ascii', 'replace').strip()
+            if line:
+                self.wfile.write((self.reply_to(line) + '\n').encode('ascii'))
+
+
 class CaylarServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -397,6 +411,59 @@ class CaylarServer(socketserver.ThreadingTCPServer):
         self.supply.stop()
 
 
+class _LineResponder(CaylarResponder):
+    def __init__(self, supply):
+        self.supply = supply
+
+
+class CaylarSim(SimServer):
+    """Simulated Caylar supply inside a node (see sim_caylar_cfg.py).
+
+    Point the CaylarIO uri at tcp://127.0.0.1:<port>. power_config must match
+    the CaylarIO's.
+    """
+    power_config = Property('front panel power configuration', StringType(), default='80V140A')
+    output_on = Parameter('state of the supply output (also switched by the driver)',
+                          BoolType(), readonly=False, default=False)
+    supply_fault = Parameter("fault name, e.g. 'WATER_FLOW'; empty for none. "
+                             'A fault switches the output off', StringType(),
+                             readonly=False, default='')
+
+    def create_model(self):
+        if self.power_config not in NATIVE_MAX_CURRENT:
+            raise ConfigError(f'power_config must be one of {sorted(NATIVE_MAX_CURRENT)}')
+        supply = FakeSupply(self.power_config)
+        supply.power = self.output_on
+        supply.power_lost = lambda: None  # SimServer calls this on power off
+        return supply
+
+    def create_protocol(self):
+        return LineProtocol(_LineResponder(self.model).reply_to)
+
+    def read_output_on(self):
+        return self.model.power
+
+    def write_output_on(self, value):
+        with self.model.lock:
+            self.model.power = value
+        return value
+
+    def read_supply_fault(self):
+        return self.model.fault_name if self.model.fault else ''
+
+    def write_supply_fault(self, value):
+        with self.model.lock:
+            self.model.fault = bool(value)
+            self.model.fault_name = value or 'NO_ERROR'
+            if value:
+                self.model.power = False
+        return value
+
+    def shutdownModule(self):
+        super().shutdownModule()
+        self.model.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--host', default='127.0.0.1')
@@ -408,7 +475,7 @@ def main():
 
     server = CaylarServer((args.host, args.port), args.config)
     server.supply.power = args.power_on
-    print(f'fake Caylar {args.config} supply listening on {args.host}:{args.port}')
+    print(f'fake Caylar {args.config} supply listening on {args.host}:{args.port}', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
