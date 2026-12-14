@@ -43,7 +43,7 @@ Layering:
 - :class:`UnistatMixin` owns the PB framing - building requests, checking the
   echoed address, and converting raw 16-bit fields to physical values. It lives
   on the module side rather than on the IO class so that a protocol-level
-  simulator (:mod:`frappy_acns.unistat_claude_sim`) can stand in for the IO
+  simulator (:mod:`frappy_acns.unistat_sim`) can stand in for the IO
   unchanged, which is the same split :mod:`frappy_acns.pfeiffer_new` uses.
 - :class:`Unistat405` is the main temperature module, and
   :class:`UnistatSensor` exposes any other read-only table entry.
