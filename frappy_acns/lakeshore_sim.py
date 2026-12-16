@@ -85,6 +85,8 @@ DISCONNECTED_RDGST = 160
 class Ls336Sim(Communicator):
     """Simulated LakeShore 336 (protocol level)."""
 
+    visibility = 'w--'  # experts only (a cfg can override it)
+
     idn = Parameter('*IDN? response', datatype=StringType(),
                     default='LSCI,MODEL336,LSASIM336,2.7', readonly=False)
     stick = Parameter("which sample stick is inserted ('cold' -> input B, "

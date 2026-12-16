@@ -39,6 +39,8 @@ from frappy.core import Communicator, Parameter, FloatRange
 class PfeifferTPGSim(Communicator):
     """Simulated Pfeiffer TPG pressure controller (protocol level)."""
 
+    visibility = 'w--'  # experts only (a cfg can override it)
+
     pressure = Parameter('centre pressure of the random walk',
                          datatype=FloatRange(0, unit='mbar'), default=5e-6,
                          readonly=False)
